@@ -1,0 +1,1392 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Invoice Pro: Fused Invoice & Stock Manager</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Pacifico&display=swap" rel="stylesheet">
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            darkMode: 'class',
+            theme: {
+                extend: {
+                    fontFamily: {
+                        sans: ['Inter', 'sans-serif'],
+                    },
+                }
+            }
+        }
+    </script>
+    <style>
+        body {
+            -webkit-font-smoothing: antialiased;
+            -moz-osx-font-smoothing: grayscale;
+        }
+        #invoice-preview-container {
+            max-width: 21cm;
+            width: 100%;
+            min-height: 29.7cm;
+            padding: 1.5cm;
+            margin: 2rem auto;
+            background: white;
+            box-shadow: 0 0 0.5cm rgba(0,0,0,0.2);
+            box-sizing: border-box;
+            transition: box-shadow 0.3s ease;
+        }
+        #invoice-preview-container:hover {
+            box-shadow: 0 0 1.5cm rgba(0,0,0,0.25);
+        }
+        @keyframes fade-in-up {
+            from { opacity: 0; transform: translateY(20px); }
+            to { opacity: 1; transform: translateY(0); }
+        }
+        .animate-fade-in-up {
+            animation: fade-in-up 0.3s ease-out forwards;
+        }
+        @keyframes fade-in {
+            from { opacity: 0; }
+            to { opacity: 1; }
+        }
+        .animate-fade-in {
+            animation: fade-in 0.2s ease-out forwards;
+        }
+        @media print {
+            body > *:not(.print-preview-overlay) {
+                display: none;
+            }
+            .print-preview-overlay {
+                position: static;
+                background: none;
+                backdrop-filter: none;
+                overflow: visible;
+                padding: 0;
+            }
+            .print-preview-toolbar {
+                display: none;
+            }
+            #invoice-preview-container {
+                box-shadow: none;
+                margin: 0;
+                padding: 1cm;
+                max-width: 100%;
+                min-height: auto;
+                border: none;
+                width: 100%;
+                height: auto;
+            }
+        }
+    </style>
+    <script type="importmap">
+{
+  "imports": {
+    "react": "https://esm.sh/react@18.3.1",
+    "react-dom/client": "https://esm.sh/react-dom@18.3.1/client",
+    "xlsx": "https://esm.sh/xlsx@0.18.5",
+    "html2canvas": "https://esm.sh/html2canvas@1.4.1",
+    "jspdf": "https://esm.sh/jspdf@2.5.1",
+    "react-dom/": "https://aistudiocdn.com/react-dom@^19.1.1/"
+  }
+}
+</script>
+</head>
+<body class="bg-gray-100 dark:bg-gray-900 font-sans">
+    <div id="root"></div>
+    <script type="module">
+import React, { useState, useEffect, useCallback, useRef, memo, useMemo } from 'react';
+import { createRoot } from 'react-dom/client';
+import * as XLSX from 'xlsx';
+import jsPDF from 'jspdf';
+import html2canvas from 'html2canvas';
+
+// --- UTILS ---
+const getTodayDate = () => {
+    return new Date().toISOString().split('T')[0];
+};
+
+const getDueDate = () => {
+    const date = new Date();
+    date.setDate(date.getDate() + 30);
+    return date.toISOString().split('T')[0];
+};
+
+const initialInvoice = {
+    invoiceNumber: 'INV-001',
+    invoiceDate: getTodayDate(),
+    dueDate: getDueDate(),
+    biller: { name: 'Your Company LLC', address: '123 Main St\nAnytown, USA 12345', email: 'billing@yourcompany.com' },
+    client: { name: 'Client Inc.', address: '456 Oak Ave\nClient City, USA 67890', email: 'accounts@clientinc.com' },
+    items: [
+        { id: '1', description: 'Web Development Services', quantity: 20, unit: 'hrs', price: 100 },
+        { id: '2', description: 'UI/UX Design Consultation', quantity: 1, unit: 'session', price: 1500 },
+    ],
+    taxRate: 8.5,
+    discountRate: 0,
+    notes: 'Payment is due within 30 days. Please make payment to the account specified.',
+    logoUrl: '',
+    signature: '',
+    currency: '$',
+    accentColor: '#4338ca',
+};
+
+const APP_STORAGE_KEY = 'progen-invoice-app-state-v8';
+
+const getInitialData = () => {
+    try {
+        const savedStateJSON = localStorage.getItem(APP_STORAGE_KEY);
+        if (savedStateJSON) {
+            const savedState = JSON.parse(savedStateJSON);
+            const mergedInvoice = { ...JSON.parse(JSON.stringify(initialInvoice)), ...savedState.invoice };
+            return {
+                invoice: mergedInvoice,
+                stock: savedState.stock || { items: [], fileName: null },
+                history: savedState.history || [],
+                theme: savedState.theme || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light'),
+                syncConfig: savedState.syncConfig || { url: '', secret: '' },
+                lastModified: savedState.lastModified || new Date().toISOString(),
+                isAutoSyncEnabled: savedState.isAutoSyncEnabled || false,
+            };
+        }
+    } catch (e) {
+        console.error("Failed to load state from local storage", e);
+        localStorage.removeItem(APP_STORAGE_KEY);
+    }
+    return {
+        invoice: JSON.parse(JSON.stringify(initialInvoice)),
+        stock: { items: [], fileName: null },
+        history: [],
+        theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light',
+        syncConfig: { url: '', secret: '' },
+        lastModified: new Date().toISOString(),
+        isAutoSyncEnabled: false,
+    };
+};
+
+const formatCurrency = (amount, currencySymbol = '$') => {
+    const numAmount = Number(amount);
+    const valueToFormat = isNaN(numAmount) ? 0 : numAmount;
+    
+    const formattedAmount = valueToFormat.toLocaleString('en-US', {
+        minimumFractionDigits: 2,
+        maximumFractionDigits: 2
+    });
+
+    return `${currencySymbol}${formattedAmount}`;
+};
+
+const commonCurrencies = [
+  { symbol: '$', name: 'USD' },
+  { symbol: '€', name: 'EUR' },
+  { symbol: '£', name: 'GBP' },
+  { symbol: '¥', name: 'JPY' },
+  { symbol: 'A$', name: 'AUD' },
+  { symbol: 'C$', name: 'CAD' },
+  { symbol: 'Fr', name: 'CHF' },
+  { symbol: '¥', name: 'CNY' },
+  { symbol: 'kr', name: 'SEK' },
+  { symbol: 'NZ$', name: 'NZD' },
+  { symbol: '₹', name: 'INR' },
+  { symbol: '৳', name: 'BDT' },
+];
+
+const uuid = () => Math.random().toString(36).slice(2, 10);
+
+// --- ICONS ---
+const TrashIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "m14.74 9-.346 9m-4.788 0L9.26 9m9.968-3.21c.342.052.682.107 1.022.166m-1.022-.165L18.16 19.673a2.25 2.25 0 0 1-2.244 2.077H8.084a2.25 2.25 0 0 1-2.244-2.077L4.772 5.79m14.456 0a48.108 48.108 0 0 0-3.478-.397m-12 .562c.34-.059.68-.114 1.022-.165m0 0a48.11 48.11 0 0 1 3.478-.397m7.5 0v-.916c0-1.18-.91-2.134-2.036-2.134H8.716c-1.126 0-2.036.954-2.036 2.134v.916m7.5 0a48.667 48.667 0 0 0-7.5 0" }));
+const PlusIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M12 4.5v15m7.5-7.5h-15" }));
+const SpinnerIcon = () => React.createElement("svg", { className: "animate-spin w-5 h-5", xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24" }, React.createElement("circle", { className: "opacity-25", cx: "12", cy: "12", r: "10", stroke: "currentColor", strokeWidth: "4" }), React.createElement("path", { className: "opacity-75", fill: "currentColor", d: "M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z" }));
+const DownloadIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5M16.5 12 12 16.5m0 0L7.5 12m4.5 4.5V3" }));
+const UploadIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M3 16.5v2.25A2.25 2.25 0 0 0 5.25 21h13.5A2.25 2.25 0 0 0 21 18.75V16.5m-13.5-9L12 3m0 0 4.5 4.5M12 3v13.5" }));
+const PrintIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M6.72 13.829c-.24.03-.48.062-.72.096m.72-.096a4.5 4.5 0 0 1 4.5 4.5v.75m-4.5-5.25a4.5 4.5 0 0 0-4.5 4.5v.75m16.5-5.25a4.5 4.5 0 0 1 4.5 4.5v.75m-4.5-5.25a4.5 4.5 0 0 0-4.5 4.5v.75m-1.5-12.75a.75.75 0 0 0-1.5 0v2.25a.75.75 0 0 0 1.5 0V3.75z" }), React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M19.5 15.75h-15a2.25 2.25 0 0 0-2.25 2.25v3.75a2.25 2.25 0 0 0 2.25 2.25h15a2.25 2.25 0 0 0 2.25-2.25v-3.75a2.25 2.25 0 0 0-2.25-2.25z" }));
+const SunIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-6 h-6" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M12 3v2.25m6.364.386-1.591 1.591M21 12h-2.25m-.386 6.364-1.591-1.591M12 18.75V21m-6.364-.386 1.591-1.591M3 12h2.25m.386-6.364 1.591 1.591" }), React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M15.75 12a3.75 3.75 0 1 1-7.5 0 3.75 3.75 0 0 1 7.5 0Z" }));
+const MoonIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-6 h-6" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M21.752 15.002A9.72 9.72 0 0 1 18 15.75c-5.385 0-9.75-4.365-9.75-9.75 0-1.33.266-2.597.748-3.752A9.753 9.753 0 0 0 3 11.25C3 16.635 7.365 21 12.75 21a9.753 9.753 0 0 0 9.002-5.998Z" }));
+const CloudIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M2.25 15a4.5 4.5 0 0 0 4.5 4.5H18a3.75 3.75 0 0 0 1.332-7.257 3 3 0 0 0-5.456-1.043 3.75 3.75 0 0 0-6.664-1.638A4.5 4.5 0 0 0 2.25 15Z" }));
+const CheckCircleIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5 text-green-500" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M9 12.75 11.25 15 15 9.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Z" }));
+const ExclamationTriangleIcon = () => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className: "w-5 h-5 text-red-500" }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" }));
+const XMarkIcon = ({ className = 'w-6 h-6' }) => React.createElement("svg", { xmlns: "http://www.w3.org/2000/svg", fill: "none", viewBox: "0 0 24 24", strokeWidth: "1.5", stroke: "currentColor", className }, React.createElement("path", { strokeLinecap: "round", strokeLinejoin: "round", d: "M6 18 18 6M6 6l12 12" }));
+
+// --- COMPONENTS ---
+
+// Using memo to prevent re-renders when parent state changes but props are the same.
+const InvoiceItem = memo(({ item, currency, stockItems, onItemChange, onRemoveItem, index }) => {
+    const [suggestions, setSuggestions] = useState([]);
+    const [isSuggestionsVisible, setIsSuggestionsVisible] = useState(false);
+    const [highlightedIndex, setHighlightedIndex] = useState(-1);
+    const containerRef = useRef(null);
+    const suggestionListRef = useRef(null);
+    const inputRef = useRef(null);
+
+    const getSuggestions = (value) => {
+        if (!stockItems || stockItems.length === 0) return [];
+        const lowercasedValue = value.toLowerCase();
+        const filtered = lowercasedValue
+            ? stockItems.filter(stockItem =>
+                (stockItem.description && stockItem.description.toLowerCase().includes(lowercasedValue)) ||
+                (stockItem.sku && stockItem.sku.toLowerCase().includes(lowercasedValue))
+            )
+            : stockItems;
+        return filtered.slice(0, 7);
+    };
+
+    const handleDescriptionChange = (e) => {
+        const value = e.target.value;
+        onItemChange(item.id, { description: value });
+
+        const newSuggestions = getSuggestions(value);
+        setSuggestions(newSuggestions);
+        setIsSuggestionsVisible(newSuggestions.length > 0);
+        setHighlightedIndex(-1);
+    };
+
+    useEffect(() => {
+        const exactMatch = stockItems.find(si => si.description.toLowerCase() === item.description.toLowerCase());
+        if (exactMatch) {
+            onItemChange(item.id, {
+                price: exactMatch.price,
+                unit: exactMatch.unit,
+            });
+        }
+    }, [item.description, stockItems]);
+
+    const showSuggestions = (e) => {
+         const newSuggestions = getSuggestions(e.target.value);
+         setSuggestions(newSuggestions);
+         setIsSuggestionsVisible(newSuggestions.length > 0);
+         setHighlightedIndex(-1);
+    };
+
+    const handleSuggestionSelect = (suggestion) => {
+        onItemChange(item.id, {
+            description: suggestion.description,
+            price: suggestion.price,
+            unit: suggestion.unit,
+        });
+        setIsSuggestionsVisible(false);
+    };
+
+    const handleKeyDown = (e) => {
+        if (!isSuggestionsVisible || suggestions.length === 0) return;
+
+        if (e.key === 'ArrowDown') {
+            e.preventDefault();
+            setHighlightedIndex(prev => (prev + 1) % suggestions.length);
+        } else if (e.key === 'ArrowUp') {
+            e.preventDefault();
+            setHighlightedIndex(prev => (prev - 1 + suggestions.length) % suggestions.length);
+        } else if (e.key === 'Enter') {
+            e.preventDefault();
+            if (highlightedIndex > -1) {
+                handleSuggestionSelect(suggestions[highlightedIndex]);
+            }
+        } else if (e.key === 'Escape') {
+            e.preventDefault();
+            setIsSuggestionsVisible(false);
+        }
+    };
+
+    useEffect(() => {
+        const handleClickOutside = (event) => {
+            if (containerRef.current && !containerRef.current.contains(event.target)) {
+                setIsSuggestionsVisible(false);
+            }
+        };
+        document.addEventListener('mousedown', handleClickOutside);
+        return () => {
+            document.removeEventListener('mousedown', handleClickOutside);
+        };
+    }, []);
+
+    useEffect(() => {
+        if (highlightedIndex > -1 && suggestionListRef.current) {
+            const el = suggestionListRef.current.children[highlightedIndex];
+            if (el) el.scrollIntoView({ block: 'nearest' });
+        }
+    }, [highlightedIndex]);
+
+    useEffect(() => {
+        if (item.isNew && inputRef.current) {
+            inputRef.current.focus();
+        }
+    }, [item.isNew]);
+
+    return (
+        React.createElement("div", { className: "grid grid-cols-12 gap-4 items-start mb-2 animate-fade-in-up", style: { animationDelay: `${index * 50}ms` }, ref: containerRef },
+            React.createElement("div", { className: "col-span-12 md:col-span-5 relative" },
+                React.createElement("input", {
+                    ref: item.isNew ? inputRef : null,
+                    type: "text",
+                    value: item.description,
+                    onChange: handleDescriptionChange,
+                    onKeyDown: handleKeyDown,
+                    onFocus: showSuggestions,
+                    placeholder: "Item description",
+                    className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm dark:bg-gray-700 dark:border-gray-600 dark:text-white",
+                    autoComplete: "off"
+                }),
+                isSuggestionsVisible && suggestions.length > 0 && (
+                    React.createElement("div", { ref: suggestionListRef, className: "absolute z-20 w-full mt-1 bg-white dark:bg-gray-800 border border-gray-300 dark:border-gray-600 rounded-md shadow-lg max-h-48 overflow-y-auto" },
+                        suggestions.map((s, idx) => (
+                            React.createElement("div", {
+                                key: s.id,
+                                onMouseDown: (e) => { e.preventDefault(); handleSuggestionSelect(s); },
+                                onMouseEnter: () => setHighlightedIndex(idx),
+                                className: `p-2 cursor-pointer text-sm ${idx === highlightedIndex ? 'bg-indigo-100 dark:bg-indigo-900' : ''}`
+                            },
+                                React.createElement("p", { className: "font-medium text-gray-800 dark:text-gray-200" }, s.description),
+                                React.createElement("div", { className: "flex justify-between text-gray-500 dark:text-gray-400 text-xs mt-1" },
+                                    React.createElement("span", null, `SKU: ${s.sku}`),
+                                    React.createElement("span", null, `Stock: ${s.stock}`),
+                                    React.createElement("span", null, `Price: ${formatCurrency(s.price, s.currency || currency)}`)
+                                )
+                            )
+                        ))
+                    )
+                )
+            ),
+            React.createElement("div", { className: "col-span-3 md:col-span-2" }, React.createElement("input", { type: "number", value: item.quantity, onChange: (e) => onItemChange(item.id, { quantity: parseFloat(e.target.value) || 0 }), placeholder: "Qty", className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm text-right dark:bg-gray-700 dark:border-gray-600 dark:text-white" })),
+            React.createElement("div", { className: "col-span-2 md:col-span-1" }, React.createElement("input", { type: "text", value: item.unit, onChange: (e) => onItemChange(item.id, { unit: e.target.value }), placeholder: "Unit", className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm dark:bg-gray-700 dark:border-gray-600 dark:text-white" })),
+            React.createElement("div", { className: "col-span-4 md:col-span-2" }, React.createElement("input", { type: "text", inputMode: "decimal", value: item.price, onChange: (e) => onItemChange(item.id, { price: parseFloat(e.target.value) || 0 }), placeholder: "Price", className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm text-right dark:bg-gray-700 dark:border-gray-600 dark:text-white" })),
+            React.createElement("div", { className: "col-span-2 md:col-span-1 text-right text-gray-800 dark:text-gray-200 font-medium pt-2" }, formatCurrency(item.quantity * item.price, currency)),
+            React.createElement("div", { className: "col-span-1 flex justify-end pt-1" }, React.createElement("button", { onClick: () => onRemoveItem(item.id), className: "text-gray-400 hover:text-red-500 p-1 rounded-full" }, React.createElement(TrashIcon, null)))
+        )
+    );
+});
+
+
+const InputField = ({ label, id, value, onChange, placeholder = '', type = 'text', inputMode }) => (
+    React.createElement("div", { className: "mb-4" },
+        React.createElement("label", { htmlFor: id, className: "block text-sm font-medium text-gray-800 dark:text-gray-300 mb-1" }, label),
+        React.createElement("input", { type, id, name: id, value, onChange, placeholder, inputMode, className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 transition dark:bg-gray-700 dark:border-gray-600 dark:text-white dark:placeholder-gray-400" })
+    )
+);
+
+const TextareaField = ({ label, id, value, onChange, placeholder = '', rows = 3 }) => (
+    React.createElement("div", { className: "mb-4" },
+        React.createElement("label", { htmlFor: id, className: "block text-sm font-medium text-gray-800 dark:text-gray-300 mb-1" }, label),
+        React.createElement("textarea", { id, name: id, rows, value, onChange, placeholder, className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 transition dark:bg-gray-700 dark:border-gray-600 dark:text-white dark:placeholder-gray-400" })
+    )
+);
+
+const CurrencySelector = ({ label, id, value, onChange }) => (
+    React.createElement("div", { className: "mb-4" },
+        React.createElement("label", { htmlFor: id, className: "block text-sm font-medium text-gray-800 dark:text-gray-300 mb-1" }, label),
+        React.createElement("select", { id, name: id, value, onChange, className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm focus:outline-none focus:ring-indigo-500 focus:border-indigo-500 transition dark:bg-gray-700 dark:border-gray-600 dark:text-white" },
+            commonCurrencies.map(c => React.createElement("option", { key: c.name, value: c.symbol }, `${c.name} (${c.symbol})`))
+        )
+    )
+);
+
+const AccentColorPicker = ({ label, id, value, onChange }) => (
+    React.createElement("div", { className: "mb-4" },
+        React.createElement("label", { htmlFor: id, className: "block text-sm font-medium text-gray-800 dark:text-gray-300 mb-1" }, label),
+        React.createElement("div", { className: "relative flex items-center" },
+            React.createElement("input", { type: "color", id, name: id, value, onChange, className: "p-1 h-10 w-14 block bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 cursor-pointer rounded-md" }),
+            React.createElement("span", { className: "ml-3 text-gray-700 dark:text-gray-300" }, value.toUpperCase())
+        )
+    )
+);
+
+const InvoicePreview = memo(({ invoice }) => {
+    const { currency, accentColor } = invoice;
+    const subtotal = invoice.items.reduce((acc, item) => acc + (item.quantity * item.price), 0);
+    const discountAmount = subtotal * (invoice.discountRate / 100);
+    const subtotalAfterDiscount = subtotal - discountAmount;
+    const tax = subtotalAfterDiscount * (invoice.taxRate / 100);
+    const total = subtotalAfterDiscount + tax;
+
+    return (
+        React.createElement("div", { id: "invoice-preview-container" },
+            React.createElement("header", { className: "flex justify-between items-start pb-6 border-b border-gray-200" },
+                React.createElement("div", null,
+                    React.createElement("h1", { className: "text-3xl font-bold text-gray-900" }, "INVOICE"),
+                    React.createElement("p", { className: "text-gray-700" }, `#${invoice.invoiceNumber}`)
+                ),
+                invoice.logoUrl ? React.createElement("img", { src: invoice.logoUrl, alt: "Company Logo", className: "max-h-20 max-w-[200px] object-contain" }) : React.createElement("div", { className: "w-32 h-20 bg-gray-100 rounded flex items-center justify-center text-gray-400 text-sm" }, "Your Logo")
+            ),
+            React.createElement("section", { className: "grid grid-cols-1 md:grid-cols-2 gap-8 my-6" },
+                React.createElement("div", null,
+                    React.createElement("h2", { className: "font-semibold text-gray-800 mb-2" }, "Billed From:"),
+                    React.createElement("p", { className: "font-bold text-gray-900" }, invoice.biller.name),
+                    React.createElement("p", { className: "text-gray-700 whitespace-pre-wrap" }, invoice.biller.address),
+                    React.createElement("p", { className: "text-gray-700" }, invoice.biller.email)
+                ),
+                React.createElement("div", null,
+                    React.createElement("h2", { className: "font-semibold text-gray-800 mb-2" }, "Billed To:"),
+                    React.createElement("p", { className: "font-bold text-gray-900" }, invoice.client.name),
+                    React.createElement("p", { className: "text-gray-700 whitespace-pre-wrap" }, invoice.client.address),
+                    React.createElement("p", { className: "text-gray-700" }, invoice.client.email)
+                ),
+                React.createElement("div", null,
+                    React.createElement("h2", { className: "font-semibold text-gray-800 mb-1" }, "Date Issued:"),
+                    React.createElement("p", { className: "text-gray-900" }, new Date(invoice.invoiceDate).toLocaleDateString())
+                ),
+                React.createElement("div", null,
+                    React.createElement("h2", { className: "font-semibold text-gray-800 mb-1" }, "Due Date:"),
+                    React.createElement("p", { className: "text-gray-900" }, new Date(invoice.dueDate).toLocaleDateString())
+                )
+            ),
+            React.createElement("section", { className: "mt-8" },
+                React.createElement("div", { className: "rounded-lg overflow-hidden border border-gray-200" },
+                    React.createElement("table", { className: "w-full text-sm" },
+                        React.createElement("thead", { style: { backgroundColor: accentColor } },
+                            React.createElement("tr", null,
+                                React.createElement("th", { className: "font-medium text-left px-4 py-2 text-white w-[55%]" }, "Description"),
+                                React.createElement("th", { className: "font-medium text-right px-4 py-2 text-white" }, "Qty/Unit"),
+                                React.createElement("th", { className: "font-medium text-right px-4 py-2 text-white" }, "Unit Price"),
+                                React.createElement("th", { className: "font-medium text-right px-4 py-2 text-white" }, "Total")
+                            )
+                        ),
+                        React.createElement("tbody", { className: "divide-y divide-gray-200" }, invoice.items.map(item => (
+                            React.createElement("tr", { key: item.id, className: "border-b border-gray-200" },
+                                React.createElement("td", { className: "py-3 px-4 text-gray-900" }, item.description),
+                                React.createElement("td", { className: "py-3 px-4 text-right text-gray-900" }, `${item.quantity} ${item.unit || ''}`),
+                                React.createElement("td", { className: "py-3 px-4 text-right text-gray-900" }, formatCurrency(item.price, currency)),
+                                React.createElement("td", { className: "py-3 px-4 text-right text-gray-900" }, formatCurrency(item.quantity * item.price, currency))
+                            )
+                        )))
+                    )
+                )
+            ),
+            React.createElement("section", { className: "mt-6 flex justify-end" },
+                React.createElement("div", { className: "w-full max-w-xs" },
+                    React.createElement("div", { className: "flex justify-between py-2 text-gray-700" },
+                        React.createElement("span", null, "Subtotal"),
+                        React.createElement("span", { className: "font-medium text-gray-900" }, formatCurrency(subtotal, currency))
+                    ),
+                    invoice.discountRate > 0 && React.createElement("div", { className: "flex justify-between py-2 text-gray-700" },
+                        React.createElement("span", null, `Discount (${invoice.discountRate}%)`),
+                        React.createElement("span", { className: "font-medium text-gray-900" }, `- ${formatCurrency(discountAmount, currency)}`)
+                    ),
+                    React.createElement("div", { className: "flex justify-between py-2 text-gray-700" },
+                        React.createElement("span", null, `Tax (${invoice.taxRate}%)`),
+                        React.createElement("span", { className: "font-medium text-gray-900" }, formatCurrency(tax, currency))
+                    ),
+                    React.createElement("div", { className: "border-t-2 border-gray-300 my-2" }),
+                    React.createElement("div", { className: "flex justify-between py-2 text-xl font-bold text-gray-900" },
+                        React.createElement("span", null, "Total"),
+                        React.createElement("span", null, formatCurrency(total, currency))
+                    )
+                )
+            ),
+            React.createElement("section", { className: "mt-16 pt-8 grid grid-cols-2 gap-12" },
+                React.createElement("div", null, 
+                    invoice.signature ? 
+                        React.createElement("img", { src: invoice.signature, alt: "Signature", className: "max-w-[200px] h-16 object-contain mb-2" }) :
+                        React.createElement("div", { className: "h-16 mb-2" }),
+                    React.createElement("p", { className: "border-t border-gray-400 pt-2 text-sm text-gray-700" }, `Authorized Signature (${invoice.biller.name})`)
+                ),
+                 React.createElement("div", null, 
+                    React.createElement("div", { className: "h-16 mb-2" }),
+                    React.createElement("p", { className: "border-t border-gray-400 pt-2 text-sm text-gray-700" }, `Client Signature (${invoice.client.name})`)
+                )
+            ),
+            invoice.notes && React.createElement("section", { className: "mt-16" },
+                React.createElement("h2", { className: "font-semibold text-gray-800 mb-2" }, "Notes"),
+                React.createElement("p", { className: "text-gray-700 text-sm whitespace-pre-wrap" }, invoice.notes)
+            ),
+            React.createElement("footer", { className: "mt-16 pt-6 border-t border-gray-200 text-center text-gray-600 text-sm" },
+                React.createElement("p", null, "Thank you for your business!")
+            )
+        )
+    );
+});
+
+// --- EDITOR SUB-COMPONENTS ---
+
+const InvoiceEditor = ({ invoice, stockItems, onInvoiceChange, onPartyChange, onItemsChange, onDrawSignature, showToast, finalizeAndSave }) => {
+    
+    const handleAddItem = () => {
+        const newItem = { id: Date.now().toString(), description: '', quantity: 1, unit: '', price: 0, isNew: true };
+        const updatedItems = invoice.items.map(item => ({...item, isNew: false}));
+        onItemsChange([...updatedItems, newItem]);
+    };
+
+    const handleRemoveItem = (id) => {
+        onItemsChange(invoice.items.filter(item => item.id !== id));
+    };
+
+    const handleItemChange = (id, updates) => {
+        onItemsChange(prevItems => 
+            prevItems.map(item =>
+                item.id === id ? { ...item, ...updates } : item
+            )
+        );
+    };
+
+    const handleFileUpload = (e, field, maxSizeMB) => {
+        const file = e.target.files?.[0];
+        if (!file || !file.type.startsWith('image/') || file.size > maxSizeMB * 1024 * 1024) {
+            showToast(`Please select an image file under ${maxSizeMB}MB.`, 'error');
+            return;
+        }
+        const reader = new FileReader();
+        reader.onload = (event) => onInvoiceChange(field, event.target?.result);
+        reader.readAsDataURL(file);
+    };
+
+    return React.createElement(React.Fragment, null, 
+        React.createElement("div", { className: "space-y-6" },
+            React.createElement("div", null,
+                React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, "Invoice Details"),
+                React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-x-4" },
+                    React.createElement(InputField, { label: "Invoice #", id: "invoiceNumber", value: invoice.invoiceNumber, onChange: (e) => onInvoiceChange('invoiceNumber', e.target.value) }),
+                    React.createElement(CurrencySelector, { label: "Currency", id: "currency", value: invoice.currency, onChange: (e) => onInvoiceChange('currency', e.target.value) }),
+                    React.createElement(InputField, { label: "Invoice Date", id: "invoiceDate", type: "date", value: invoice.invoiceDate, onChange: (e) => onInvoiceChange('invoiceDate', e.target.value) }),
+                    React.createElement(InputField, { label: "Due Date", id: "dueDate", type: "date", value: invoice.dueDate, onChange: (e) => onInvoiceChange('dueDate', e.target.value) }),
+                    React.createElement(AccentColorPicker, { label: "Accent Color", id: "accentColor", value: invoice.accentColor, onChange: (e) => onInvoiceChange('accentColor', e.target.value) })
+                ),
+                 React.createElement("div", { className: "mt-4" },
+                    React.createElement("label", { className: "block text-sm font-medium text-gray-800 dark:text-gray-300 mb-1" }, "Company Logo"),
+                    React.createElement("div", { className: "mt-1 flex items-center gap-4" },
+                        React.createElement("div", { className: "flex-shrink-0 h-16 w-16 rounded-md border border-gray-300 dark:border-gray-600 flex items-center justify-center bg-gray-50 dark:bg-gray-700 overflow-hidden" },
+                            invoice.logoUrl ? React.createElement("img", { src: invoice.logoUrl, alt: "Company Logo", className: "h-full w-full object-contain" }) : React.createElement(UploadIcon, null)
+                        ),
+                        React.createElement("div", null,
+                            React.createElement("input", { type: "file", id: "logo-upload-input", className: "hidden", accept: "image/*", onChange: (e) => handleFileUpload(e, 'logoUrl', 2) }),
+                            React.createElement("button", { type: "button", onClick: () => document.getElementById('logo-upload-input')?.click(), className: "px-3 py-1.5 text-sm font-medium text-indigo-700 bg-indigo-100 rounded-md hover:bg-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-300 dark:hover:bg-indigo-900/80" }, invoice.logoUrl ? 'Change' : 'Upload'),
+                            invoice.logoUrl && React.createElement("button", { type: "button", onClick: () => onInvoiceChange('logoUrl', ''), className: "ml-2 px-3 py-1.5 text-sm font-medium text-gray-700 bg-gray-100 rounded-md hover:bg-gray-200 dark:bg-gray-600 dark:text-gray-200 dark:hover:bg-gray-500" }, "Remove")
+                        )
+                    )
+                )
+            ),
+            React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+                 React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, "Parties"),
+                 React.createElement("div", { className: "grid grid-cols-1 gap-6" },
+                    React.createElement("div", null,
+                        React.createElement("h3", { className: "text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2" }, "Biller"),
+                        React.createElement(InputField, { label: "Biller Name", id: "biller-name", value: invoice.biller.name, onChange: (e) => onPartyChange('biller', 'name', e.target.value) }),
+                        React.createElement(TextareaField, { label: "Biller Address", id: "biller-address", value: invoice.biller.address, onChange: (e) => onPartyChange('biller', 'address', e.target.value) }),
+                        React.createElement(InputField, { label: "Biller Email", id: "biller-email", type: "email", value: invoice.biller.email, onChange: (e) => onPartyChange('biller', 'email', e.target.value) })
+                    ),
+                    React.createElement("div", null,
+                        React.createElement("h3", { className: "text-lg font-semibold text-gray-900 dark:text-gray-100 mb-2" }, "Client"),
+                        React.createElement(InputField, { label: "Client Name", id: "client-name", value: invoice.client.name, onChange: (e) => onPartyChange('client', 'name', e.target.value) }),
+                        React.createElement(TextareaField, { label: "Client Address", id: "client-address", value: invoice.client.address, onChange: (e) => onPartyChange('client', 'address', e.target.value) }),
+                        React.createElement(InputField, { label: "Client Email", id: "client-email", type: "email", value: invoice.client.email, onChange: (e) => onPartyChange('client', 'email', e.target.value) })
+                    )
+                 )
+            ),
+            React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+                React.createElement("h3", { className: "text-lg font-semibold text-gray-900 dark:text-gray-100 mb-3 border-b dark:border-gray-700 pb-2" }, "Items"),
+                invoice.items.map((item, index) => (
+                    React.createElement(InvoiceItem, {
+                        key: item.id,
+                        item,
+                        currency: invoice.currency,
+                        stockItems,
+                        onItemChange: handleItemChange,
+                        onRemoveItem: handleRemoveItem,
+                        index,
+                    })
+                )),
+                React.createElement("button", { onClick: handleAddItem, className: "mt-4 flex items-center gap-2 text-sm font-medium text-indigo-600 hover:text-indigo-800 dark:text-indigo-400 dark:hover:text-indigo-300" }, React.createElement(PlusIcon, null), " Add Item")
+            ),
+            React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+                React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, "Summary"),
+                React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-2 gap-4" },
+                    React.createElement(InputField, { label: "Tax Rate (%)", id: "tax-rate", type: "number", value: invoice.taxRate, onChange: (e) => onInvoiceChange('taxRate', parseFloat(e.target.value) || 0) }),
+                    React.createElement(InputField, { label: "Discount Rate (%)", id: "discount-rate", type: "number", value: invoice.discountRate, onChange: (e) => onInvoiceChange('discountRate', parseFloat(e.target.value) || 0) })
+                )
+            ),
+             React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+                React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, "Notes"),
+                React.createElement(TextareaField, { label: "Notes / Terms", id: "notes", value: invoice.notes, onChange: (e) => onInvoiceChange('notes', e.target.value), rows: 4 })
+            ),
+            React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+                React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-2" }, "Your Signature"),
+                 React.createElement("div", { className: "relative w-full max-w-sm" },
+                    React.createElement("div", {
+                        onClick: onDrawSignature,
+                        className: "h-24 w-full bg-gray-50 dark:bg-gray-700/50 border-2 border-dashed border-gray-300 dark:border-gray-600 rounded-lg flex items-center justify-center cursor-pointer hover:bg-gray-100 dark:hover:bg-gray-700 transition"
+                    },
+                        invoice.signature ?
+                            React.createElement("img", { src: invoice.signature, alt: "Signature", className: "h-full w-full object-contain p-2" }) :
+                            React.createElement("span", { className: "text-gray-500 dark:text-gray-400" }, "Click to Sign")
+                    ),
+                    invoice.signature && React.createElement("button", {
+                        onClick: (e) => { e.stopPropagation(); onInvoiceChange('signature', ''); },
+                        className: "absolute -top-2 -right-2 bg-red-500 text-white rounded-full p-1 hover:bg-red-600 transition z-10",
+                        "aria-label": "Clear Signature"
+                    },
+                        React.createElement(XMarkIcon, { className: "w-4 h-4" })
+                    )
+                )
+            ),
+            React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+              React.createElement("button", {
+                onClick: finalizeAndSave,
+                className: "w-full flex justify-center items-center gap-2 text-lg font-semibold text-white bg-green-600 rounded-md px-4 py-3 hover:bg-green-700 transition"
+              }, "Finalize & Save")
+            )
+        )
+    );
+};
+
+const StockEditor = ({ stock, onStockChange, showToast, currency }) => {
+    const [editItem, setEditItem] = useState(null);
+    const [form, setForm] = useState({ id: '', description: '', price: '0', unit: '', sku: '', stock: '0', dateAdded: getTodayDate(), currency: currency });
+    const [searchTerm, setSearchTerm] = useState('');
+    const [sortConfig, setSortConfig] = useState({ key: 'description', direction: 'ascending' });
+    const [showLowStockOnly, setShowLowStockOnly] = useState(false);
+    const LOW_STOCK_THRESHOLD = 10;
+
+    const requestSort = (key) => {
+        let direction = 'ascending';
+        if (sortConfig.key === key && sortConfig.direction === 'ascending') {
+            direction = 'descending';
+        }
+        setSortConfig({ key, direction });
+    };
+
+    const sortedAndFilteredItems = useMemo(() => {
+        let items = [...(stock.items || [])];
+
+        items = items.filter(item => {
+            const matchesSearch = item.description.toLowerCase().includes(searchTerm.toLowerCase()) ||
+                                item.sku.toLowerCase().includes(searchTerm.toLowerCase());
+            const matchesLowStock = !showLowStockOnly || item.stock <= LOW_STOCK_THRESHOLD;
+            return matchesSearch && matchesLowStock;
+        });
+
+        items.sort((a, b) => {
+            if (a[sortConfig.key] === null || a[sortConfig.key] === undefined) return 1;
+            if (b[sortConfig.key] === null || b[sortConfig.key] === undefined) return -1;
+            
+            const aVal = a[sortConfig.key];
+            const bVal = b[sortConfig.key];
+
+            if (typeof aVal === 'string' && typeof bVal === 'string') {
+                if (aVal.toLowerCase() < bVal.toLowerCase()) return sortConfig.direction === 'ascending' ? -1 : 1;
+                if (aVal.toLowerCase() > bVal.toLowerCase()) return sortConfig.direction === 'ascending' ? 1 : -1;
+            } else {
+                 if (Number(aVal) < Number(bVal)) return sortConfig.direction === 'ascending' ? -1 : 1;
+                 if (Number(aVal) > Number(bVal)) return sortConfig.direction === 'ascending' ? 1 : -1;
+            }
+            return 0;
+        });
+
+        return items;
+    }, [stock.items, searchTerm, showLowStockOnly, sortConfig]);
+
+    const SortableHeader = ({ children, sortKey, alignment = 'left' }) => {
+        const isSorting = sortConfig.key === sortKey;
+        const directionIcon = sortConfig.direction === 'ascending' ? '▲' : '▼';
+        const alignClass = alignment === 'right' ? 'justify-end' : 'justify-start';
+        return React.createElement("th", { className: `p-3` },
+            React.createElement("button", { 
+                onClick: () => requestSort(sortKey), 
+                className: `w-full flex items-center gap-1 font-semibold text-gray-600 dark:text-gray-300 hover:text-gray-900 dark:hover:text-white transition-colors duration-150 ${alignClass}`,
+                "aria-label": `Sort by ${children}`
+            },
+                children,
+                isSorting && React.createElement("span", { className: "text-xs" }, directionIcon)
+            )
+        );
+    };
+
+    const handleFormChange = (e) => {
+        const { id, value } = e.target;
+        setForm(prev => ({ ...prev, [id]: value }));
+    };
+
+    const clearForm = () => {
+        setForm({ id: '', description: '', price: '0', unit: '', sku: '', stock: '0', dateAdded: getTodayDate(), currency: currency });
+        setEditItem(null);
+    };
+
+    const handleSave = () => {
+        if (!form.description || !form.sku) {
+            showToast('Description and SKU are required.', 'error');
+            return;
+        }
+
+        if (!editItem && stock.items.some(i => i.sku.toLowerCase() === form.sku.toLowerCase())) {
+            showToast('SKU already exists. Please use a unique SKU.', 'error');
+            return;
+        }
+
+        const newItem = {
+            id: editItem?.id || uuid(),
+            description: form.description,
+            price: parseFloat(form.price) || 0,
+            unit: form.unit,
+            sku: form.sku,
+            stock: parseInt(form.stock) || 0,
+            dateAdded: form.dateAdded,
+            currency: form.currency,
+        };
+
+        let updatedItems;
+        if (editItem) {
+            updatedItems = stock.items.map(item => item.id === editItem.id ? newItem : item);
+            showToast('Item updated successfully!', 'success');
+        } else {
+            updatedItems = [...stock.items, newItem];
+            showToast('Item added to stock!', 'success');
+        }
+        onStockChange({ ...stock, items: updatedItems });
+        clearForm();
+    };
+    
+    const handleEdit = (item) => {
+        setEditItem(item);
+        setForm({
+            id: item.id,
+            description: item.description,
+            price: String(item.price),
+            unit: item.unit,
+            sku: item.sku,
+            stock: String(item.stock),
+            dateAdded: item.dateAdded || getTodayDate(),
+            currency: item.currency || currency,
+        });
+    };
+    
+    const handleDelete = (id) => {
+        if(window.confirm('Are you sure you want to delete this stock item?')){
+            const updatedItems = stock.items.filter(item => item.id !== id);
+            onStockChange({ ...stock, items: updatedItems });
+            showToast('Item deleted.', 'info');
+        }
+    };
+
+    const handleStockUpload = (e) => {
+        const file = e.target.files?.[0];
+        if (!file || !file.name.toLowerCase().endsWith('.xlsx')) {
+            if (file) showToast('Please upload a valid XLSX file.', 'error');
+            return;
+        }
+
+        const reader = new FileReader();
+        reader.onload = (event) => {
+            try {
+                const data = new Uint8Array(event.target?.result);
+                const workbook = XLSX.read(data, { type: 'array' });
+                const worksheet = workbook.Sheets[workbook.SheetNames[0]];
+                const json = XLSX.utils.sheet_to_json(worksheet, { defval: "" });
+
+                const findValue = (row, keys) => {
+                    const lowercasedRow = {};
+                    for (const key in row) {
+                       lowercasedRow[key.toLowerCase().trim()] = row[key];
+                    }
+                    for (const key of keys.map(k => k.toLowerCase())) {
+                        if (lowercasedRow[key] != null && String(lowercasedRow[key]).trim() !== '') return lowercasedRow[key];
+                    }
+                    return null;
+                };
+
+                const stockItems = json.map((row, index) => ({
+                    id: String(findValue(row, ['ID']) || `item-${index}`),
+                    description: String(findValue(row, ['Item Name', 'Description', 'Product']) || ''),
+                    price: parseFloat(findValue(row, ['Unit Price', 'Price'])) || 0,
+                    unit: String(findValue(row, ['Unit', 'Units']) || ''),
+                    sku: String(findValue(row, ['SKU', 'Product ID']) || ''),
+                    stock: parseInt(findValue(row, ['Stock', 'In Stock', 'Quantity'])) || 0,
+                    currency: String(findValue(row, ['Currency'])) || currency,
+                })).filter(item => item.description && item.sku);
+                
+                if (stockItems.length === 0) {
+                    showToast('No valid items found. Check your XLSX file for headers like Description, SKU, Price, etc.', 'warning');
+                    return;
+                }
+
+                onStockChange({ items: stockItems, fileName: file.name });
+                showToast(`Stock list loaded with ${stockItems.length} items.`, 'success');
+            } catch (error) {
+                console.error("Error parsing XLSX:", error);
+                showToast('Failed to parse XLSX file.', 'error');
+            }
+        };
+        reader.readAsArrayBuffer(file);
+    };
+
+    return React.createElement("div", { className: "space-y-6" },
+        React.createElement("div", null,
+            React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, editItem ? 'Edit Item' : 'Add New Item'),
+            React.createElement("div", { className: "grid grid-cols-1 md:grid-cols-3 gap-x-4" },
+                React.createElement(InputField, { label: "Item Description", id: "description", value: form.description, onChange: handleFormChange, placeholder: "e.g., Web Development" }),
+                React.createElement(InputField, { label: "SKU", id: "sku", value: form.sku, onChange: handleFormChange, placeholder: "e.g., WEB-DEV-01" }),
+                React.createElement(InputField, { label: "Unit", id: "unit", value: form.unit, onChange: handleFormChange, placeholder: "e.g., hrs, pcs" }),
+                React.createElement(InputField, { label: "Unit Price", id: "price", type: "text", inputMode: "decimal", value: form.price, onChange: handleFormChange }),
+                React.createElement(CurrencySelector, { label: "Currency", id: "currency", value: form.currency, onChange: handleFormChange }),
+                React.createElement(InputField, { label: "In Stock", id: "stock", type: "number", value: form.stock, onChange: handleFormChange }),
+                React.createElement(InputField, { label: "Date Added", id: "dateAdded", type: "date", value: form.dateAdded, onChange: handleFormChange })
+            ),
+            React.createElement("div", { className: "flex items-center gap-4 mt-4" },
+                React.createElement("button", { onClick: handleSave, className: "px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700" }, editItem ? 'Update Item' : 'Save Item'),
+                React.createElement("button", { onClick: clearForm, className: "px-4 py-2 text-sm font-medium text-gray-700 bg-gray-100 rounded-md hover:bg-gray-200 dark:bg-gray-600 dark:text-gray-200 dark:hover:bg-gray-500" }, "Cancel")
+            )
+        ),
+        React.createElement("div", { className: "border-t dark:border-gray-700 pt-6" },
+            React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, "Current Inventory"),
+            React.createElement("div", { className: "flex flex-col md:flex-row justify-between items-start md:items-center gap-4 mb-4" },
+                React.createElement("div", { className: "flex-grow w-full md:w-auto" },
+                    React.createElement("input", { type: "text", placeholder: "Search by name or SKU...", value: searchTerm, onChange: (e) => setSearchTerm(e.target.value), className: "w-full md:w-80 px-3 py-2 border border-gray-300 rounded-md shadow-sm dark:bg-gray-700 dark:border-gray-600 dark:text-white", "aria-label": "Search inventory" })
+                ),
+                React.createElement("div", { className: "flex items-center justify-between md:justify-end gap-4 w-full md:w-auto flex-wrap" },
+                    React.createElement("div", { className: "flex items-center" },
+                        React.createElement("input", { type: "checkbox", id: "low-stock-filter", checked: showLowStockOnly, onChange: () => setShowLowStockOnly(prev => !prev), className: "h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500 dark:bg-gray-600 dark:border-gray-500" }),
+                        React.createElement("label", { htmlFor: "low-stock-filter", className: "ml-2 text-sm text-gray-800 dark:text-gray-300 whitespace-nowrap" }, "Low stock only")
+                    ),
+                    React.createElement("div", null,
+                        React.createElement("input", { type: "file", id: "stock-upload-input", className: "hidden", accept: ".xlsx", onChange: handleStockUpload }),
+                        React.createElement("button", { type: "button", onClick: () => document.getElementById('stock-upload-input')?.click(), className: "flex items-center gap-2 px-3 py-1.5 text-sm font-medium text-white bg-gray-700 dark:bg-gray-600 rounded-md hover:bg-gray-800 dark:hover:bg-gray-500" }, React.createElement(UploadIcon, null), React.createElement("span", { className: "hidden sm:inline" }, "Upload XLSX"), React.createElement("span", { className: "sm:hidden" }, "Upload"))
+                    )
+                )
+            ),
+            React.createElement("div", { className: "overflow-x-auto" },
+                React.createElement("table", { className: "w-full text-left text-sm" },
+                     React.createElement("thead", { className: "bg-gray-50 dark:bg-gray-700/50 text-left text-xs font-medium text-gray-500 dark:text-gray-400 uppercase tracking-wider" },
+                        React.createElement("tr", null,
+                            React.createElement(SortableHeader, { children: "Description", sortKey: "description" }),
+                            React.createElement(SortableHeader, { children: "SKU", sortKey: "sku" }),
+                            React.createElement(SortableHeader, { children: "Date Added", sortKey: "dateAdded" }),
+                            React.createElement(SortableHeader, { children: "Price", sortKey: "price", alignment: "right" }),
+                            React.createElement(SortableHeader, { children: "Currency", sortKey: "currency" }),
+                            React.createElement(SortableHeader, { children: "Stock", sortKey: "stock", alignment: "right" }),
+                            React.createElement("th", { className: "p-3" }, React.createElement("span", { className: "sr-only" }, "Actions"))
+                        )
+                    ),
+                    React.createElement("tbody", null, sortedAndFilteredItems.length > 0 ? sortedAndFilteredItems.map(item =>
+                        React.createElement("tr", { key: item.id, className: "border-b dark:border-gray-700" },
+                            React.createElement("td", {className: "p-3"}, item.description),
+                            React.createElement("td", {className: "p-3 font-mono text-gray-600 dark:text-gray-400"}, item.sku),
+                            React.createElement("td", {className: "p-3"}, item.dateAdded ? new Date(item.dateAdded).toLocaleDateString() : 'N/A'),
+                            React.createElement("td", {className: "p-3 text-right"}, formatCurrency(item.price, item.currency || currency)),
+                            React.createElement("td", {className: "p-3"}, item.currency || currency),
+                            React.createElement("td", {className: "p-3 text-right font-medium"},
+                                React.createElement("div", { className: "flex items-center justify-end gap-2" },
+                                     item.stock,
+                                     (item.stock > 0 && item.stock <= LOW_STOCK_THRESHOLD) && React.createElement("span", { className: "h-2.5 w-2.5 bg-yellow-400 rounded-full", title: `Low Stock: ${item.stock}` }),
+                                     item.stock === 0 && React.createElement("span", { className: "h-2.5 w-2.5 bg-red-500 rounded-full", title: "Out of Stock" })
+                                )
+                            ),
+                            React.createElement("td", {className: "p-3"}, 
+                                React.createElement("div", { className: "flex gap-2" },
+                                    React.createElement("button", { onClick: () => handleEdit(item), className: "text-indigo-600 dark:text-indigo-400 hover:underline text-xs" }, "Edit"),
+                                    React.createElement("button", { onClick: () => handleDelete(item.id), className: "text-red-600 dark:text-red-400 hover:underline text-xs" }, "Delete")
+                                )
+                            )
+                        )
+                    ) : React.createElement("tr", null, React.createElement("td", { colSpan: 7, className: "text-center p-8 text-gray-500 dark:text-gray-400" }, "No items match your criteria.")))
+                )
+            )
+        )
+    );
+};
+
+const HistoryViewer = ({ history, setInvoice, setHistory, showToast, setActiveTab, currency }) => {
+    const [searchTerm, setSearchTerm] = useState('');
+
+    const viewInvoice = (id) => {
+        const invoiceToView = history.find(inv => inv.id === id);
+        if(invoiceToView){
+            setInvoice(invoiceToView);
+            setActiveTab('invoice');
+            showToast('Loaded invoice from history.', 'info');
+        }
+    };
+
+    const duplicateInvoice = (id) => {
+        const invoiceToDup = history.find(inv => inv.id === id);
+        if(invoiceToDup){
+            const newDraft = { ...invoiceToDup, invoiceNumber: `${invoiceToDup.invoiceNumber}-COPY`, items: invoiceToDup.items.map(i => ({...i, id: uuid()})) };
+            setInvoice(newDraft);
+            setActiveTab('invoice');
+            showToast('Duplicated invoice. Now in draft mode.', 'info');
+        }
+    };
+
+    const deleteInvoice = (id) => {
+        if(window.confirm('Are you sure you want to delete this invoice record?')){
+            const updatedHistory = history.filter(inv => inv.id !== id);
+            setHistory(updatedHistory);
+            showToast('Invoice record deleted.', 'info');
+        }
+    };
+
+    const filteredHistory = history.filter(inv => 
+        inv.invoiceNumber.toLowerCase().includes(searchTerm.toLowerCase()) ||
+        inv.client.name.toLowerCase().includes(searchTerm.toLowerCase())
+    );
+
+    return React.createElement("div", { className: "space-y-6" },
+        React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100" }, "Invoice History"),
+        React.createElement("input", { type: "text", placeholder: "Search by invoice # or client name...", value: searchTerm, onChange: e => setSearchTerm(e.target.value), className: "w-full px-3 py-2 border border-gray-300 rounded-md shadow-sm dark:bg-gray-700 dark:border-gray-600 dark:text-white" }),
+        React.createElement("div", { className: "overflow-x-auto" },
+            React.createElement("table", { className: "w-full text-left text-sm" },
+                React.createElement("thead", { className: "bg-gray-50 dark:bg-gray-700/50" }, 
+                    React.createElement("tr", null, 
+                        React.createElement("th", {className: "p-3"}, "Date"),
+                        React.createElement("th", {className: "p-3"}, "Invoice #"),
+                        React.createElement("th", {className: "p-3"}, "Client"),
+                        React.createElement("th", {className: "p-3 text-right"}, "Total"),
+                        React.createElement("th", {className: "p-3"}, "Actions")
+                    )
+                ),
+                React.createElement("tbody", null, filteredHistory.map(inv =>
+                    React.createElement("tr", { key: inv.id, className: "border-b dark:border-gray-700" },
+                        React.createElement("td", {className: "p-3"}, new Date(inv.invoiceDate).toLocaleDateString()),
+                        React.createElement("td", {className: "p-3 font-mono"}, inv.invoiceNumber),
+                        React.createElement("td", {className: "p-3"}, inv.client.name),
+                        React.createElement("td", {className: "p-3 text-right"}, formatCurrency(inv.items.reduce((sum, i) => sum + i.price * i.quantity, 0) * (1 - inv.discountRate / 100) * (1 + inv.taxRate / 100), inv.currency)),
+                        React.createElement("td", {className: "p-3"}, 
+                            React.createElement("div", { className: "flex gap-2" },
+                                React.createElement("button", { onClick: () => viewInvoice(inv.id), className: "text-indigo-600 dark:text-indigo-400 hover:underline text-xs" }, "View"),
+                                React.createElement("button", { onClick: () => duplicateInvoice(inv.id), className: "text-green-600 dark:text-green-400 hover:underline text-xs" }, "Duplicate"),
+                                React.createElement("button", { onClick: () => deleteInvoice(inv.id), className: "text-red-600 dark:text-red-400 hover:underline text-xs" }, "Delete")
+                            )
+                        )
+                    )
+                ))
+            )
+        )
+    );
+};
+
+// --- MODALS & OVERLAYS ---
+const SyncErrorHelp = () => {
+    return React.createElement("div", { className: "mt-4 p-3 bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-900/50 rounded-md text-left text-xs text-red-700 dark:text-red-300" },
+        React.createElement("p", { className: "font-semibold mb-1 text-sm" }, "Troubleshooting Tip"),
+        React.createElement("p", null, "This error often occurs when the server at your URL isn't configured to accept requests from this web application (due to a browser security feature called CORS)."),
+        React.createElement("p", { className: "mt-2" }, "To fix this, your server needs to include the following header in its responses:", React.createElement("br", null), React.createElement("code", { className: "bg-red-100 dark:bg-red-900/50 rounded px-1 py-0.5 text-xs font-mono select-all" }, "Access-Control-Allow-Origin: *")),
+        React.createElement("a", { href: "https://developer.mozilla.org/en-US/docs/Web/HTTP/CORS", target: "_blank", rel: "noopener noreferrer", className: "font-medium hover:underline mt-2 inline-block text-sm" }, "Learn more about CORS →")
+    );
+};
+
+const SyncModal = ({ isOpen, onClose, syncConfig, onSyncConfigChange, isAutoSyncEnabled, onAutoSyncChange, handleSync, isSyncing, syncStatus }) => {
+    if (!isOpen) return null;
+
+    const syncStatusColors = { info: 'text-gray-600 dark:text-gray-400', success: 'text-green-600 dark:text-green-400', error: 'text-red-600 dark:text-red-400', update_available: 'text-yellow-600 dark:text-yellow-400' };
+    let statusMessage = syncStatus.message;
+    if (syncStatus.type === 'update_available') {
+        statusMessage = "A newer version of your data is available on the server. Sync now to get the latest."
+    }
+    const isCorsError = syncStatus.type === 'error' && syncStatus.message.includes('CORS');
+
+    return React.createElement("div", { className: "fixed inset-0 bg-black/30 backdrop-blur-sm z-40 flex items-center justify-center animate-fade-in", onClick: onClose },
+        React.createElement("div", { className: "bg-white dark:bg-gray-800 w-full max-w-md rounded-lg shadow-xl p-6 m-4 animate-fade-in-up", onClick: e => e.stopPropagation() },
+            React.createElement("div", { className: "flex justify-between items-center mb-4" },
+                React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100" }, "Multi-Device Sync"),
+                React.createElement("button", { onClick: onClose, className: "p-1 rounded-full text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700" }, React.createElement(XMarkIcon, null))
+            ),
+            React.createElement("p", { className: "text-sm text-gray-700 dark:text-gray-300 mb-4" }, "Sync data using a cloud service or a local server."),
+            React.createElement(InputField, { label: "Sync Server URL", id: "sync-url", value: syncConfig.url, onChange: (e) => onSyncConfigChange(prev => ({ ...prev, url: e.target.value })), placeholder: "e.g., http://192.168.1.10/api/data" }),
+            React.createElement(InputField, { label: "Secret Key (Optional)", id: "sync-secret", type: "password", value: syncConfig.secret, onChange: (e) => onSyncConfigChange(prev => ({ ...prev, secret: e.target.value })), placeholder: "Sent as Bearer token" }),
+            React.createElement("div", { className: "flex items-center justify-between mt-4 mb-4" },
+              React.createElement("label", { htmlFor: "auto-sync-toggle", className: "text-sm font-medium text-gray-800 dark:text-gray-300" }, "Auto-sync (every 10s)"),
+              React.createElement("button", {
+                id: "auto-sync-toggle",
+                onClick: () => onAutoSyncChange(prev => !prev),
+                className: `relative inline-flex h-6 w-11 flex-shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors duration-200 ease-in-out focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:ring-offset-2 ${isAutoSyncEnabled ? 'bg-indigo-600' : 'bg-gray-200 dark:bg-gray-600'}`
+              },
+                React.createElement("span", {
+                  className: `inline-block h-5 w-5 transform rounded-full bg-white shadow ring-0 transition duration-200 ease-in-out ${isAutoSyncEnabled ? 'translate-x-5' : 'translate-x-0'}`
+                })
+              )
+            ),
+            React.createElement("button", { onClick: () => handleSync(), disabled: isSyncing, className: "w-full mt-2 flex justify-center items-center gap-2 text-sm font-medium text-white bg-indigo-600 rounded-md px-3 py-2 hover:bg-indigo-700 transition disabled:bg-indigo-300" },
+                isSyncing ? React.createElement(React.Fragment, null, React.createElement(SpinnerIcon, null), " Syncing...") : "Sync Now"
+            ),
+            statusMessage && React.createElement("p", { className: `text-sm mt-3 text-center ${syncStatusColors[syncStatus.type]}` }, statusMessage),
+            isCorsError && React.createElement(SyncErrorHelp, null)
+        )
+    );
+};
+
+const SignatureModal = ({ isOpen, onClose, onSave, theme }) => {
+    const [activeTab, setActiveTab] = useState('type');
+    const canvasRef = useRef(null);
+    const [isDrawing, setIsDrawing] = useState(false);
+
+    const [typedName, setTypedName] = useState('');
+    const fontStyles = ['Pacifico', 'cursive', 'fantasy'];
+    const [selectedFont, setSelectedFont] = useState(fontStyles[0]);
+
+    const drawColors = useMemo(() => [
+        { name: 'Black', value: '#000000' },
+        { name: 'Blue', value: '#0f42b3' },
+        { name: 'Red', value: '#d91818' },
+    ], []);
+    const [brushColor, setBrushColor] = useState(drawColors[0].value);
+    const [brushThickness, setBrushThickness] = useState(2);
+    const [isCanvasEmpty, setIsCanvasEmpty] = useState(true);
+
+    const [uploadedImage, setUploadedImage] = useState(null);
+
+    const handleClearCanvas = useCallback(() => {
+        const canvas = canvasRef.current;
+        if (canvas) {
+            const ctx = canvas.getContext('2d');
+            ctx?.clearRect(0, 0, canvas.width, canvas.height);
+            setIsCanvasEmpty(true);
+        }
+    }, []);
+    
+    useEffect(() => {
+        if (isOpen) {
+            setActiveTab('type');
+            setTypedName('');
+            handleClearCanvas();
+            setUploadedImage(null);
+            setBrushColor(theme === 'dark' ? '#FFFFFF' : '#000000');
+            setSelectedFont(fontStyles[0]);
+        }
+    }, [isOpen, theme, handleClearCanvas]);
+
+    const getCoordinates = (event) => {
+        const canvas = canvasRef.current;
+        if (!canvas) return { x: 0, y: 0 };
+        const rect = canvas.getBoundingClientRect();
+        const touch = event.touches?.[0];
+        return {
+            x: (touch?.clientX || event.clientX) - rect.left,
+            y: (touch?.clientY || event.clientY) - rect.top
+        };
+    };
+
+    const startDrawing = (event) => {
+        setIsCanvasEmpty(false);
+        const { x, y } = getCoordinates(event);
+        const ctx = canvasRef.current?.getContext('2d');
+        if (!ctx) return;
+        ctx.beginPath();
+        ctx.moveTo(x, y);
+        setIsDrawing(true);
+    };
+
+    const draw = (event) => {
+        if (!isDrawing) return;
+        event.preventDefault();
+        const { x, y } = getCoordinates(event);
+        const ctx = canvasRef.current?.getContext('2d');
+        if (!ctx) return;
+        ctx.lineTo(x, y);
+        ctx.stroke();
+    };
+
+    const stopDrawing = () => setIsDrawing(false);
+
+    useEffect(() => {
+        if (activeTab !== 'draw' || !isOpen) return;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        
+        const dpr = window.devicePixelRatio || 1;
+        const rect = canvas.parentElement.getBoundingClientRect();
+        canvas.width = rect.width * dpr;
+        canvas.height = rect.height * dpr;
+        const ctx = canvas.getContext('2d');
+        ctx?.scale(dpr, dpr);
+        
+        if (ctx) {
+            ctx.strokeStyle = brushColor;
+            ctx.lineWidth = brushThickness;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+        }
+    }, [isOpen, activeTab, brushColor, brushThickness]);
+
+    const textToDataUrl = (text, font, color) => {
+        const canvas = document.createElement('canvas');
+        const ctx = canvas.getContext('2d');
+        const fontSize = 50;
+        const padding = 20;
+        ctx.font = `${fontSize}px ${font}`;
+        const textMetrics = ctx.measureText(text);
+        canvas.width = textMetrics.width + padding * 2;
+        canvas.height = fontSize + padding * 2;
+        ctx.font = `${fontSize}px ${font}`;
+        ctx.fillStyle = color;
+        ctx.textBaseline = 'middle';
+        ctx.textAlign = 'center';
+        ctx.fillText(text, canvas.width / 2, canvas.height / 2);
+        return canvas.toDataURL('image/png');
+    };
+
+    const handleImageUpload = (e) => {
+        const file = e.target.files?.[0];
+        if (file && file.type.startsWith('image/')) {
+            const reader = new FileReader();
+            reader.onload = (event) => setUploadedImage(event.target?.result);
+            reader.readAsDataURL(file);
+        }
+    };
+
+    const handleSave = () => {
+        let signatureData = '';
+        if (activeTab === 'type' && typedName) {
+            signatureData = textToDataUrl(typedName, selectedFont, theme === 'dark' ? '#FFFFFF' : '#000000');
+        } else if (activeTab === 'draw' && !isCanvasEmpty) {
+            signatureData = canvasRef.current?.toDataURL('image/png') || '';
+        } else if (activeTab === 'upload' && uploadedImage) {
+            signatureData = uploadedImage;
+        }
+        onSave(signatureData);
+        onClose();
+    };
+    
+    if (!isOpen) return null;
+
+    const TabButton = ({ id, children }) => React.createElement("button", {
+        onClick: () => setActiveTab(id),
+        className: `px-4 py-2 text-sm font-medium rounded-md ${activeTab === id ? 'bg-indigo-100 text-indigo-700 dark:bg-indigo-900/50 dark:text-indigo-300' : 'text-gray-600 hover:bg-gray-100 dark:text-gray-300 dark:hover:bg-gray-700'}`
+    }, children);
+    
+    return React.createElement("div", { className: "fixed inset-0 bg-black/30 backdrop-blur-sm z-40 flex items-center justify-center animate-fade-in", onClick: onClose }, 
+        React.createElement("div", { className: "bg-white dark:bg-gray-800 w-full max-w-lg rounded-lg shadow-xl m-4 animate-fade-in-up", onClick: e => e.stopPropagation() },
+            React.createElement("div", { className: "p-6" },
+                React.createElement("h2", { className: "text-xl font-bold text-gray-900 dark:text-gray-100 mb-4" }, "Create Signature"),
+                React.createElement("div", { className: "flex items-center gap-2 p-1 bg-gray-100 dark:bg-gray-900/50 rounded-lg mb-4" },
+                    React.createElement(TabButton, { id: 'type' }, "Type"),
+                    React.createElement(TabButton, { id: 'draw' }, "Draw"),
+                    React.createElement(TabButton, { id: 'upload' }, "Upload")
+                ),
+                React.createElement("div", { className: "min-h-[250px]" },
+                    activeTab === 'type' && React.createElement("div", { className: "animate-fade-in" },
+                        React.createElement(InputField, { label: "Full Name", id: "typed-name", value: typedName, onChange: e => setTypedName(e.target.value), placeholder: "Enter your name" }),
+                        React.createElement("div", { className: "space-y-3 mt-4" }, fontStyles.map(font => 
+                            React.createElement("div", {
+                                key: font,
+                                onClick: () => setSelectedFont(font),
+                                className: `p-4 border rounded-md cursor-pointer ${selectedFont === font ? 'border-indigo-500 ring-2 ring-indigo-500' : 'border-gray-300 dark:border-gray-600'}`,
+                                style: { fontFamily: font, fontSize: '2rem', color: theme === 'dark' ? 'white' : 'black' }
+                            }, typedName || "Signature Preview")
+                        ))
+                    ),
+                    activeTab === 'draw' && React.createElement("div", { className: "animate-fade-in" },
+                        React.createElement("div", { className: "w-full h-48 bg-gray-100 dark:bg-gray-700 rounded-md border border-gray-300 dark:border-gray-600 cursor-crosshair" },
+                            React.createElement("canvas", { ref: canvasRef, onMouseDown: startDrawing, onMouseMove: draw, onMouseUp: stopDrawing, onMouseLeave: stopDrawing, onTouchStart: startDrawing, onTouchMove: draw, onTouchEnd: stopDrawing, className: "w-full h-full" })
+                        ),
+                        React.createElement("div", { className: "flex justify-between items-center mt-2" },
+                           React.createElement("div", { className: "flex items-center gap-2" },
+                               drawColors.map(color => React.createElement("button", { key: color.name, onClick: () => setBrushColor(color.value), className: `w-6 h-6 rounded-full border-2 ${brushColor === color.value ? 'border-indigo-500' : 'border-transparent'}`, style: { backgroundColor: color.value }, "aria-label": color.name })),
+                               React.createElement("div", { className: "w-px h-6 bg-gray-200 dark:bg-gray-600 mx-1" }),
+                               [1, 2, 4].map(thickness => React.createElement("button", { key: thickness, onClick: () => setBrushThickness(thickness), className: `flex items-center justify-center w-6 h-6 rounded-full ${brushThickness === thickness ? 'bg-gray-200 dark:bg-gray-600' : ''}` }, 
+                                   React.createElement("span", { className: `block bg-black dark:bg-white rounded-full`, style: { width: `${thickness * 3}px`, height: `${thickness * 3}px` } })
+                               ))
+                           ),
+                           React.createElement("button", { onClick: handleClearCanvas, className: "px-3 py-1 text-sm font-medium text-gray-700 bg-gray-100 rounded-md hover:bg-gray-200 dark:bg-gray-600 dark:text-gray-200 dark:hover:bg-gray-500" }, "Clear")
+                        )
+                    ),
+                     activeTab === 'upload' && React.createElement("div", { className: "animate-fade-in flex flex-col items-center justify-center h-full" },
+                        uploadedImage ? 
+                            React.createElement("img", { src: uploadedImage, alt: "Signature preview", className: "max-h-40 object-contain" }) :
+                            React.createElement("p", { className: "text-gray-500" }, "Upload an image of your signature."),
+                        React.createElement("input", { type: "file", id: "signature-upload-modal", className: "hidden", accept: "image/*", onChange: handleImageUpload }),
+                        React.createElement("button", { onClick: () => document.getElementById('signature-upload-modal')?.click(), className: "mt-4 px-4 py-2 text-sm font-medium text-indigo-700 bg-indigo-100 rounded-md hover:bg-indigo-200 dark:bg-indigo-900/50 dark:text-indigo-300 dark:hover:bg-indigo-900/80" }, uploadedImage ? "Change Image" : "Select Image")
+                    )
+                )
+            ),
+            React.createElement("div", { className: "flex justify-end gap-4 p-4 bg-gray-50 dark:bg-gray-800/50 border-t border-gray-200 dark:border-gray-700" },
+                React.createElement("button", { onClick: onClose, className: "px-4 py-2 text-sm font-medium text-gray-700 bg-white rounded-md border border-gray-300 hover:bg-gray-50 dark:bg-gray-700 dark:text-gray-200 dark:hover:bg-gray-600 dark:border-gray-600" }, "Cancel"),
+                React.createElement("button", { onClick: handleSave, className: "px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700" }, "Save Signature")
+            )
+        )
+    );
+};
+
+const PrintPreview = ({ invoice, onClose }) => {
+    useEffect(() => {
+        const handleKeyDown = (e) => {
+            if (e.key === 'Escape') onClose();
+        };
+        document.addEventListener('keydown', handleKeyDown);
+        document.body.style.overflow = 'hidden';
+        return () => {
+            document.removeEventListener('keydown', handleKeyDown);
+            document.body.style.overflow = 'auto';
+        };
+    }, [onClose]);
+
+    return React.createElement("div", { className: "fixed inset-0 bg-gray-900/80 backdrop-blur-sm z-50 flex flex-col items-center overflow-y-auto animate-fade-in print-preview-overlay" },
+        React.createElement("div", { className: "w-full bg-white dark:bg-gray-800 shadow-lg p-3 print-preview-toolbar sticky top-0 z-10" },
+            React.createElement("div", { className: "max-w-screen-lg mx-auto flex justify-between items-center" },
+                React.createElement("h3", { className: "text-lg font-bold text-gray-900 dark:text-gray-100" }, "Print Preview"),
+                React.createElement("div", { className: "flex items-center gap-4" },
+                    React.createElement("button", { onClick: () => window.print(), className: "flex items-center gap-2 px-4 py-2 text-sm font-medium text-white bg-indigo-600 rounded-md hover:bg-indigo-700" }, React.createElement(PrintIcon, null), "Print Now"),
+                    React.createElement("button", { onClick: onClose, className: "p-2 rounded-full text-gray-500 hover:bg-gray-100 dark:hover:bg-gray-700" }, React.createElement(XMarkIcon, null))
+                )
+            )
+        ),
+        React.createElement("div", { className: "py-8" }, React.createElement(InvoicePreview, { invoice }))
+    );
+};
+
+// --- MAIN APP COMPONENT ---
+const App = () => {
+    const [initialData] = useState(getInitialData());
+    const [invoice, setInvoice] = useState(initialData.invoice);
+    const [stock, setStock] = useState(initialData.stock);
+    const [history, setHistory] = useState(initialData.history);
+    const [theme, setTheme] = useState(initialData.theme);
+    const [syncConfig, setSyncConfig] = useState(initialData.syncConfig);
+    const [lastModified, setLastModified] = useState(initialData.lastModified);
+    const [isAutoSyncEnabled, setIsAutoSyncEnabled] = useState(initialData.isAutoSyncEnabled);
+    const [isSyncModalOpen, setIsSyncModalOpen] = useState(false);
+    const [isSignatureModalOpen, setIsSignatureModalOpen] = useState(false);
+    const [isPrintPreviewActive, setIsPrintPreviewActive] = useState(false);
+    const [syncStatus, setSyncStatus] = useState({ type: 'idle', message: '' });
+    const isSyncing = syncStatus.type === 'syncing';
+    const [activeTab, setActiveTab] = useState('invoice');
+    const [toast, setToast] = useState({ isVisible: false, message: '', type: 'info' });
+
+    useEffect(() => {
+        document.documentElement.classList.toggle('dark', theme === 'dark');
+    }, [theme]);
+
+    useEffect(() => {
+        const debounceSave = setTimeout(() => {
+            try {
+                const stateToSave = { invoice, stock, history, theme, syncConfig, lastModified, isAutoSyncEnabled };
+                localStorage.setItem(APP_STORAGE_KEY, JSON.stringify(stateToSave));
+            } catch (e) { console.error("Failed to save state", e); }
+        }, 500);
+        return () => clearTimeout(debounceSave);
+    }, [invoice, stock, history, theme, syncConfig, lastModified, isAutoSyncEnabled]);
+
+    const handleInvoiceChange = useCallback((field, value) => {
+        setInvoice(prev => ({ ...prev, [field]: value }));
+    }, []);
+
+    const handlePartyChange = useCallback((party, field, value) => {
+        setInvoice(prev => ({ ...prev, [party]: { ...prev[party], [field]: value } }));
+    }, []);
+
+    const handleItemsChange = useCallback((updater) => {
+        setInvoice(prev => {
+            const newItems = typeof updater === 'function' ? updater(prev.items) : updater;
+            return { ...prev, items: newItems };
+        });
+    }, []);
+    
+    const handleStockChange = useCallback((newStock) => {
+        setStock(newStock);
+    }, []);
+
+    const handleHistoryChange = useCallback((newHistory) => {
+        setHistory(newHistory);
+    }, []);
+
+    const showToast = (message, type = 'info', duration = 3000) => {
+        setToast({ isVisible: true, message, type });
+        setTimeout(() => setToast({ isVisible: false, message: '', type: 'info' }), duration);
+    };
+
+    const finalizeAndSave = () => {
+        // Validation
+        for (const item of invoice.items) {
+            if (!item.description) continue;
+            const stockItem = stock.items.find(si => si.description.toLowerCase() === item.description.toLowerCase());
+            if (stockItem && item.quantity > stockItem.stock) {
+                showToast(`Not enough stock for ${item.description}. Available: ${stockItem.stock}`, 'error');
+                return;
+            }
+        }
+
+        // Deduct stock
+        const newStockItems = stock.items.map(stockItem => {
+            const invoiceItem = invoice.items.find(invItem => invItem.description.toLowerCase() === stockItem.description.toLowerCase());
+            if (invoiceItem) {
+                return { ...stockItem, stock: stockItem.stock - invoiceItem.quantity };
+            }
+            return stockItem;
+        });
+        setStock(prev => ({ ...prev, items: newStockItems }));
+
+        // Add to history
+        const newHistoryItem = {
+            ...invoice,
+            id: uuid(),
+            createdAt: new Date().toISOString(),
+            status: 'finalized',
+        };
+        setHistory(prev => [newHistoryItem, ...prev]);
+
+        // Create new invoice
+        const lastInvNum = parseInt(invoice.invoiceNumber.split('-').pop() || '0');
+        const newInvNum = `INV-${(lastInvNum + 1).toString().padStart(3, '0')}`;
+        setInvoice({ ...initialInvoice, invoiceNumber: newInvNum });
+
+        showToast(`Invoice ${invoice.invoiceNumber} finalized! Stock levels updated.`, 'success');
+        setActiveTab('stock');
+    };
+
+    const handleDownloadPdf = async () => {
+        const invoiceEl = document.getElementById('invoice-preview-container');
+        if(!invoiceEl) return;
+        const canvas = await html2canvas(invoiceEl, { scale: 2 });
+        const imgData = canvas.toDataURL('image/png');
+        const pdf = new jsPDF({ orientation: 'p', unit: 'px', format: [canvas.width, canvas.height] });
+        pdf.addImage(imgData, 'PNG', 0, 0, canvas.width, canvas.height);
+        pdf.save(`Invoice-${invoice.invoiceNumber}.pdf`);
+    };
+
+    const toastColors = { info: 'bg-blue-500', success: 'bg-green-500', error: 'bg-red-500', warning: 'bg-yellow-500' };
+
+    return (
+        React.createElement("div", { className: "min-h-screen flex flex-col" },
+            toast.isVisible && React.createElement("div", { className: `fixed bottom-5 right-5 ${toastColors[toast.type]} text-white py-3 px-6 rounded-lg shadow-lg animate-fade-in-up z-50` }, toast.message),
+            React.createElement("header", { className: "bg-white dark:bg-gray-800 shadow-sm dark:border-b dark:border-gray-700 sticky top-0 z-30" },
+                React.createElement("div", { className: "container mx-auto px-4 sm:px-6 lg:px-8" },
+                    React.createElement("div", { className: "flex justify-between items-center py-4" },
+                        React.createElement("h1", { className: "text-2xl font-bold text-gray-900 dark:text-gray-100" }, "Invoice Pro"),
+                        React.createElement("div", { className: "flex items-center gap-2 sm:gap-4" },
+                            React.createElement("button", { onClick: handleDownloadPdf, className: "flex items-center gap-2 text-sm font-medium bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-md px-3 py-2 hover:bg-gray-50 dark:hover:bg-gray-600" }, React.createElement(DownloadIcon, null), React.createElement("span", { className: "hidden sm:inline" }, "Download")),
+                            React.createElement("button", { onClick: () => setIsPrintPreviewActive(true), className: "flex items-center gap-2 text-sm font-medium bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 rounded-md px-3 py-2 hover:bg-gray-50 dark:hover:bg-gray-600" }, React.createElement(PrintIcon, null), React.createElement("span", { className: "hidden sm:inline" }, "Print")),
+                            React.createElement("button", { onClick: () => setTheme(prev => prev === 'light' ? 'dark' : 'light'), className: "p-2 rounded-md bg-white dark:bg-gray-700 border border-gray-300 dark:border-gray-600 hover:bg-gray-50 dark:hover:bg-gray-600", "aria-label": "Toggle theme" }, theme === 'light' ? React.createElement(MoonIcon, null) : React.createElement(SunIcon, null))
+                        )
+                    )
+                )
+            ),
+            React.createElement("main", { className: "container mx-auto px-4 sm:px-6 lg:px-8 py-8 flex-grow" },
+                React.createElement("div", { className: "grid grid-cols-1 gap-8" },
+                    React.createElement("div", { className: "bg-white dark:bg-gray-800 p-6 rounded-lg shadow-md" },
+                        React.createElement(EditorTabs, { activeTab: activeTab, setActiveTab: setActiveTab }),
+                        React.createElement("div", { className: "pt-6" },
+                            activeTab === 'invoice' && React.createElement(InvoiceEditor, { invoice, stockItems: stock.items, onInvoiceChange: handleInvoiceChange, onPartyChange: handlePartyChange, onItemsChange: handleItemsChange, onDrawSignature: () => setIsSignatureModalOpen(true), showToast, finalizeAndSave }),
+                            activeTab === 'stock' && React.createElement(StockEditor, { stock, onStockChange: handleStockChange, showToast, currency: invoice.currency }),
+                            activeTab === 'history' && React.createElement(HistoryViewer, { history, setInvoice, setHistory: handleHistoryChange, showToast, setActiveTab, currency: invoice.currency })
+                        )
+                    ),
+                    React.createElement("div", null,
+                        React.createElement(InvoicePreview, { invoice: invoice })
+                    )
+                )
+            ),
+            isSyncModalOpen && React.createElement(SyncModal, { isOpen: isSyncModalOpen, onClose: () => setIsSyncModalOpen(false), syncConfig, onSyncConfigChange: setSyncConfig, isAutoSyncEnabled, onAutoSyncChange: setIsAutoSyncEnabled, handleSync: () => {}, isSyncing, syncStatus }),
+            isSignatureModalOpen && React.createElement(SignatureModal, { isOpen: isSignatureModalOpen, onClose: () => setIsSignatureModalOpen(false), onSave: (dataUrl) => handleInvoiceChange('signature', dataUrl), theme: theme }),
+            isPrintPreviewActive && React.createElement(PrintPreview, { invoice: invoice, onClose: () => setIsPrintPreviewActive(false) })
+        )
+    );
+};
+
+const EditorTabs = ({ activeTab, setActiveTab }) => {
+    const tabs = ['invoice', 'stock', 'history'];
+    return React.createElement("div", { className: "border-b border-gray-200 dark:border-gray-700" },
+        React.createElement("nav", { className: "-mb-px flex space-x-6", "ariaLabel": "Tabs" },
+            tabs.map(tab => (
+                React.createElement("button", {
+                    key: tab,
+                    onClick: () => setActiveTab(tab),
+                    className: `capitalize whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm ${
+                        activeTab === tab 
+                        ? 'border-indigo-500 text-indigo-600 dark:text-indigo-400' 
+                        : 'border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 dark:text-gray-400 dark:hover:text-gray-200 dark:hover:border-gray-600'}`
+                }, tab)
+            ))
+        )
+    );
+};
+
+const rootEl = document.getElementById('root');
+if (rootEl) {
+    const root = createRoot(rootEl);
+    root.render(React.createElement(App, null));
+}
+    </script>
+</body>
+</html>
